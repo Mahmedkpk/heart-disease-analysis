@@ -1,0 +1,342 @@
+---
+title: "603 Project"
+output:
+  pdf_document: default
+  html_notebook: default
+---
+
+```{r, message=FALSE, warning=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(GGally)   
+library(car)      
+library(pROC)     
+library(RKaggle)  
+```
+
+```{r}
+health_data_df = get_dataset("redwankarimsony/heart-disease-data") # reads the CSV file
+head(health_data_df, 4)
+```
+
+## Independence
+
+The independence assumption requires that each observation be independent of the others. Since each observation in the Heart Disease data-set represents an individual patient, and no repeated measurements are assumed, the independence assumption is considered reasonable.
+
+### Data Cleaning
+
+```{r}
+# Data cleaning
+
+heart_clean_df <- health_data_df %>%
+  rename(site = dataset) %>% 
+  mutate(
+    # Sets impossible values to NA
+    chol = ifelse(chol == 0, NA, chol),
+    trestbps = ifelse(trestbps == 0, NA, trestbps),
+    # Creates a binary disease indicator
+    diseased = ifelse(num != 0, 1, 0),
+    # Converts categorical predictors to factors
+    across(
+      c(sex, fbs, exang, cp, restecg, site),
+      as.factor
+    )
+  ) %>%
+  # Selects the response variable and candidate predictors
+   dplyr::select(diseased, num, age, sex, cp, trestbps, fbs, restecg, chol,
+                thalch, exang, oldpeak, site) %>%  
+  na.omit() %>%  # drop rows still incomplete
+  mutate(across(c(sex, cp, fbs, restecg, exang, site), as.factor))   # mutated this so its categorical not numbers
+nrow(heart_clean_df) 
+```
+
+
+Now it is important to mention that there are some variables we have dropped before hand. `slope`, `ca`, `thal` (ST slope, vessels colored by fluoroscopy, thallium test) results  had alot of missing values, and dropping rows with those missing values meant we would be left with a very small data-set!
+In the above code chunk, we also converted cholesterol values that were missing or 0 and resting blood pressure to NA - if you are alive, you have cholesterol and a resting blood pressure :)
+
+### Data Split
+
+A neat trick we picked up from DATA 601 was to split data 80/20 - 80 to train our model on, and the rest of the 20% we can utilize to check how our model performs!
+```{r}
+set.seed(603)   # keeps the split identical on every run
+sick_rows    = which(heart_clean_df$diseased == 1)
+healthy_rows = which(heart_clean_df$diseased == 0)
+
+train_rows = c(
+  sample(sick_rows,    size = round(0.8 * length(sick_rows))), # 80% of the diseased
+  sample(healthy_rows, size = round(0.8 * length(healthy_rows)))  # 80% of the healthy
+)
+
+train_df = heart_clean_df[train_rows, ] # The rows selected for training
+test_df  = heart_clean_df[-train_rows, ]  #Negative Indexing
+
+c(train = nrow(train_df), test = nrow(test_df))
+prop.table(table(train_df$diseased))
+prop.table(table(test_df$diseased))
+```
+We can see from the above example that the training data and the test data set now has approximately the same percentage of health and diseased patients. This is a good indicator!
+
+### Explore the training data
+
+```{r, message=FALSE}
+ggpairs(train_df,
+        columns = c("age", "trestbps", "thalch", "oldpeak"),   # numeric predictors
+        mapping = aes(colour = factor(diseased)))              # salmon = 0, teal = 1
+```
+
+This step is not a formal step, but to explore data and have a look at any multicollinearity and see how data moves with each other.
+
+The strongest co linearity is between thalch (age with max heart rate), which makes sense as older hearts peak lower.
+
+From seeing the graphs:
+1. Diseased patients (teal) are a bit older than non diseased (red)
+2. Resting Blood Pressure almost sit on top of each other 
+3. Thalch (max heart rate) - non diseased patients peak higher than diseased - so this seems to be a strong indicator!
+4. ST-Depression (old peak) - it seems that diseased patients are spread out while non diseased peak at 0!
+
+
+### Full Main Effects Model
+
+```{r}
+pred_heart_full = glm(diseased ~ age + trestbps + chol + thalch +oldpeak + sex + fbs +
+                        exang + cp + restecg + site, family = "binomial", data = train_df)
+```
+
+#### Used Stepwise Model Selection (actually logistic regression uses different function from linear regression...)
+
+```{r}
+step_mod = step(pred_heart_full, direction = "both", trace = TRUE)
+```
+```{r}
+summary(step_mod)
+```
+
+
+### Reduced Model
+
+```{r}
+pred_heart_red = step_mod
+```
+
+#### Likelihood Ratio Test: Full vs. Reduced Main-Effects Models
+
+
+```{r}
+anova(pred_heart_red, pred_heart_full, test = "Chisq")
+```
+
+```{r}
+AIC(pred_heart_full,
+pred_heart_red)
+```
+The above Anova table checks the following hypothesis:
+$$
+H_0: \beta_{age}=\beta_{trestbps}=\beta_{restecg}=\beta_{site}=0
+\newline
+H_A: \text{Atleast one of the above beta is not 0}
+$$
+
+A likelihood ratio test showed the six removed coefficients did not significantly improve fit ($\chi^2 = 4.25$, df = 6, p = 0.64), so the reduced model was retained.
+
+The reduced model also has a lower AIC (467.7896) vs the full model (475.5412)
+
+
+```{r}
+summary(pred_heart_red)
+```
+
+```{r}
+drop1(pred_heart_red, test = "Chisq")
+```
+From the above table, we can see that dropping any one variable will lead to the reduction in AIC - hence we drop the terms in the reduced model.
+
+### Multicollinearity
+
+```{r}
+vif(pred_heart_red)
+```
+From online resources 'read the GVIF^(1/(2*Df)) column; under 2.24 is fine'. The term 'GVIF^(1/(2xDf)' is there because it accounts for the multi-level terms.
+With vales 
+
+### Interactions
+
+```{r}
+pred_heart_int = glm(diseased ~ (chol + thalch + oldpeak + sex + fbs +exang + cp)^2,
+                     family = "binomial", data = train_df)
+```
+
+```{r}
+step_mod_int = step(pred_heart_int, direction = "both", trace = FALSE)
+```
+
+```{r}
+pred_heart_int_red = step_mod_int
+```
+
+#### Likelihood Ratio Test: Full vs. Reduced Models (with interactions)
+$$
+\begin{aligned}
+H_0 &: \text{All excluded interaction coefficients are zero.} \\
+H_a &: \text{At least one excluded interaction coefficient is nonzero.}
+\end{aligned}
+$$
+
+```{r}
+anova(pred_heart_int_red, pred_heart_int)
+```
+
+```{r}
+AIC(pred_heart_int,
+pred_heart_int_red)
+```
+
+Since the p-value (0.8572) is greater than the significance level of 0.05, we fail to reject the null hypothesis. There is insufficient evidence that including the additional two-way interaction terms significantly improves the model fit. Furthermore, the reduced interaction model has a lower AIC (462.00 vs 490.89). Therefore, we prefer the reduced interaction model for its parsimony.
+
+```{r}
+summary(pred_heart_int_red)
+```
+
+```{r}
+drop1(pred_heart_int_red, test = "Chisq")
+```
+```{r}
+anova(pred_heart_red, pred_heart_int_red, test = "Chisq")
+BIC(pred_heart_red, pred_heart_int_red)
+```
+From the above table, 
+$H_0:$ all 11 interaction coefficients equal 0. The interactions don't improve the model, and the main-effects model is adequate.
+
+$H_A:$ at least one of the 11 interaction coefficients is not 0.
+
+The interactions jointly improved fit $\chi^2$ = 27.79, df = 11, p = 0.003), but no single interaction was reliably significant (apart from exang:cp) along with the fact that BIC strongly favoured the main-effects model ($\approx$ 510 vs $\approx$ 552). We retained the main-effects model for stability and interpretability.
+
+### Higher-order Model 
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+train_df %>%
+  pivot_longer(cols = c(chol, thalch, oldpeak), names_to = "predictor", values_to = "value") %>%
+  group_by(predictor) %>%
+  mutate(group = if (first(predictor) == "oldpeak") {
+           # many patients sit at exactly 0, so use fixed cut points
+           as.character(cut(value, breaks = c(-Inf, -0.01, 0, 0.5, 1, 1.5, 2, 3, Inf)))
+         } else {
+           # chol and thalch: ten equal-sized groups (deciles)
+           as.character(cut(value,
+                            breaks = unique(quantile(value, probs = seq(0, 1, 0.1))),
+                            include.lowest = TRUE))
+         }) %>%
+  group_by(predictor, group) %>%
+  summarise(mean_value = mean(value), n = n(), cases = sum(diseased == 1), .groups = "drop") %>%
+  mutate(log_odds = log((cases + 0.5) / (n - cases + 0.5))) %>%
+  ggplot(aes(x = mean_value, y = log_odds)) +
+  geom_point(aes(size = n)) +
+  geom_smooth(aes(weight = n), method = "lm", se = FALSE, colour = "blue") +
+  geom_smooth(aes(weight = n), method = "loess", se = FALSE, colour = "red") +
+  facet_wrap(~ predictor, scales = "free_x", nrow = 1) +
+  labs(title = "Linearity of Log-Odds", x = "Predictor Value", y = "Empirical Log-Odds",
+       size = "Patients in group") +
+  theme_minimal()
+```
+
+The empirical log-odds plots show approximately linear relationships for all three numeric predictors, but not equally so. ST depression (oldpeak) is the straightest: the log-odds rise steadily across its range with no visible curve. Maximum heart rate (thalch) follows its straight-line fit through the middle of the range but bends downward in the highest group (around 180 bpm), where there are fewer patients. Cholesterol shows a weak upward trend that flattens at higher values. Because thalch and cholesterol are the two that bend, we tested a quadratic term for each to check whether the curvature was real. Neither was significant at the 5% level: $thalch^2$ gave $\chi^2 = 3.20$, df = 1, p = 0.073, and $chol^2$ gave $\chi^2 = 0.66$, df = 1, p = 0.42. Neither lowered AIC by more than 2. We therefore keep all three predictors linear, with the caveat that thalch is the closest call.
+
+```{r}
+pred_heart_quad <- update(
+  pred_heart_red,
+  . ~ . + I(chol^2)
+)
+```
+
+```{r}
+anova(pred_heart_red, pred_heart_quad, test = "Chisq")
+```
+
+```{r}
+AIC(pred_heart_red, pred_heart_quad)
+```
+$$
+H_0: \beta_{cholestrol^2} = 0 \quad \text{(the log-odds change linearly with cholestrol)}
+\newline
+H_a: \beta_{cholestrol^2} \neq 0 \quad  \text{(the relationship is curved)}
+$$
+Adding $cholestrol^2$ lowers the deviance by only 0.66168 on 1 df, and p=0.416 ($>\alpha=0.05$). Hence we fail to reject the null hypothesis. This is backed up by our AIC, which rises by 1.3383 points, indicating adding this term makes the model worse!
+
+
+```{r}
+pred_heart_quad_thalch <- update(
+  pred_heart_red,
+  . ~ . + I(thalch^2)
+)
+```
+
+```{r}
+anova(pred_heart_red, pred_heart_quad_thalch, test = "Chisq")
+```
+
+```{r}
+AIC(pred_heart_red, pred_heart_quad_thalch)
+```
+
+$$
+H_0: \beta_{thalch^2} = 0 \quad \text{(the log-odds change linearly with max heart rate)}
+\newline
+H_a: \beta_{thalch^2} \neq 0 \quad  \text{(the relationship is curved)}
+$$
+Adding $thalch^2$ lowers the deviance by 3.2033 on 1 df, and $p=0.0735$ ($>\alpha=0.05$). Hence we fail to reject the null hypothesis, though this is the closest call of the numeric predictors. Our AIC drops slightly from $467.79$ to $466.59$ ($\Delta AIC = -1.20$), but a difference of less than 2 points is not a meaningful improvement, so the extra term is not justified. The slight bend in the linearity plot comes mainly from the highest heart-rate group, which has few patients, so we keep $thalch$ linear.
+
+
+
+```{r}
+final_model = pred_heart_red
+summary(final_model)
+```
+
+### Testing on the unseen 20%
+
+This chunk of code was prepared by AI, since we explained what we wanted from the training split. Lets see how our model performs!
+
+```{r}
+train_prob = predict(final_model, type = "response")                     # training probabilities
+test_prob  = predict(final_model, newdata = test_df, type = "response")  # test probabilities
+
+roc_train = roc(train_df$diseased, train_prob)
+roc_test  = roc(test_df$diseased, test_prob)
+auc(roc_train)
+auc(roc_test)
+
+plot(roc_test, print.auc = TRUE, main = "ROC curve: test set", xlim=c(1,0))
+plot(roc_train, add = TRUE, col = "grey")
+legend("bottomright", legend = c("Test", "Training"), col = c("black", "grey"), lwd = 2)
+
+coords(roc_train, x = "best", best.method = "youden",# cut-off chosen on TRAINING data
+       ret = c("threshold", "sensitivity", "specificity"))
+
+threshold = 0.5     # or the Youden threshold above
+test_pred = factor(ifelse(test_prob > threshold, 1, 0), levels = c(0, 1))
+actual    = factor(test_df$diseased, levels = c(0, 1))
+conf_mat  = table(Predicted = test_pred, Actual = actual)
+conf_mat
+
+TP = conf_mat["1", "1"]; TN = conf_mat["0", "0"]
+FP = conf_mat["1", "0"]; FN = conf_mat["0", "1"]
+
+round(c(accuracy    = (TP + TN) / sum(conf_mat),
+        sensitivity = TP / (TP + FN),
+        specificity = TN / (TN + FP),
+        precision   = TP / (TP + FP)), 3)
+
+
+```
+
+
+To check how well the final model works on patients it has not seen, we applied it to the 132 patients held back in the test set. The model's area under the ROC curve (AUC) was 0.887 on the training data and 0.923 on the test data. An AUC of 0.923 means that if we pick one patient with heart disease and one without at random, the model gives the diseased patient the higher predicted risk about 92% of the time. The test AUC being slightly higher than the training AUC does not mean the model works better on new patients. With only 132 test patients, a split that happened to contain a few easier cases can move the AUC by a few points. What matters is that the test score did not drop, which tells us the model is not overfitting to the training data.
+
+Using a cut-off of 0.5, the model correctly classified 111 of the 132 test patients, an accuracy of 84.1%. That compares with 52.3% if we simply predicted "no disease" for everyone. It caught 54 of the 63 patients with heart disease (sensitivity 0.857) and correctly cleared 57 of the 69 without it (specificity 0.826). When the model predicted disease, it was right 81.8% of the time (precision). The errors were 9 missed cases and 12 false alarms. In a screening setting, a false alarm leads to further testing, while a missed case could send a sick patient home, so we would rather keep missed cases low.
+
+We also looked for the best cut-off on the training data using Youden's index, which picks the threshold that maximises sensitivity plus specificity. It suggested a cut-off of 0.411 instead of 0.5, with a training sensitivity of 0.837 and specificity of 0.766. A lower cut-off flags more patients as diseased, which would catch more true cases at the cost of more false alarms. Since the model already reached a sensitivity of 0.857 on the test set at 0.5, we kept 0.5 as the reported threshold.
